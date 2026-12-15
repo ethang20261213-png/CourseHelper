@@ -108,3 +108,21 @@ jobs:
           go mod tidy
           go mod verify
           go test -mod=readonly -v ./internal/privatefs ./config ./pkg/web ./client ./util
+      - name: Windows ConPTY smoke
+        if: matrix.os == 'windows-latest'
+        timeout-minutes: 5
+        shell: pwsh
+        env:
+          CGO_ENABLED: '0'
+          GOFLAGS: -mod=readonly
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:CH_SMOKE_EXE = Join-Path $env:RUNNER_TEMP 'CourseHelper.exe'
+          try {
+            go build -trimpath -o $env:CH_SMOKE_EXE ./cmd/CourseHelper
+            if ($LASTEXITCODE) { throw 'Windows build failed' }
+            go test -tags=windows_smoke -count=1 -timeout=90s -v -run '^TestWindowsSmoke$' ./config
+            if ($LASTEXITCODE) { throw 'Windows smoke failed' }
+          } finally {
+            Remove-Item -LiteralPath $env:CH_SMOKE_EXE -Force -ErrorAction SilentlyContinue
+          }

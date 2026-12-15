@@ -1,0 +1,366 @@
+//go:build windows && windows_smoke
+
+package config
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+	"unsafe"
+
+	"github.com/zalando/go-keyring"
+	"golang.org/x/sys/windows"
+)
+
+const localURL = "http://127.0.0.1:6688"
+
+// 持续排空输出，避免 ClosePseudoConsole 等待管道而死锁。终端内容不得写入 CI 日志。
+func startConsole(t *testing.T, exe string) (*os.File, uint32, string) {
+	in, keyboard, err := os.Pipe()
+	must(t, err)
+	defer in.Close()
+	t.Cleanup(func() { keyboard.Close() })
+	screen, out, err := os.Pipe()
+	must(t, err)
+	defer out.Close()
+	t.Cleanup(func() { screen.Close() })
+	var h windows.Handle
+	must(t, windows.CreatePseudoConsole(windows.Coord{X: 220, Y: 50}, windows.Handle(in.Fd()), windows.Handle(out.Fd()), 0, &h))
+	t.Cleanup(func() { windows.ClosePseudoConsole(h) })
+	ready := make(chan string, 1)
+	go func() {
+		link := regexp.MustCompile(`http://127\.0\.0\.1:6688/\?token=[A-Za-z0-9_-]{43}`)
+		var data bytes.Buffer
+		buf := make([]byte, 4096)
+		for {
+			n, err := screen.Read(buf)
+			if err != nil {
+				return
+			}
+			data.Write(buf[:n])
+			if u := link.FindString(data.String()); u != "" && strings.Contains(data.String(), "本地安全选课助手") {
+				ready <- u
+				io.Copy(io.Discard, screen)
+				return
+			}
+		}
+	}()
+	attrs, err := windows.NewProcThreadAttributeList(1)
+	must(t, err)
+	defer attrs.Delete()
+	// Win32 要求传 HPCON 本身，而非它的地址。
+	must(t, attrs.Update(windows.PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, *(*unsafe.Pointer)(unsafe.Pointer(&h)), unsafe.Sizeof(h)))
+	var si windows.StartupInfoEx
+	si.Cb = uint32(unsafe.Sizeof(si))
+	si.ProcThreadAttributeList = attrs.List()
+	var pi windows.ProcessInformation
+	path, err := windows.UTF16PtrFromString(exe)
+	must(t, err)
+	must(t, windows.CreateProcess(path, nil, nil, nil, false, windows.EXTENDED_STARTUPINFO_PRESENT, nil, nil, &si.StartupInfo, &pi))
+	windows.CloseHandle(pi.Thread)
+	t.Cleanup(func() {
+		defer windows.CloseHandle(pi.Process)
+		windows.TerminateProcess(pi.Process, 1)
+		if state, err := windows.WaitForSingleObject(pi.Process, 5000); err != nil || state != windows.WAIT_OBJECT_0 {
+			t.Error("进程未退出")
+		}
+	})
+	select {
+	case u := <-ready:
+		return keyboard, pi.ProcessId, u
+	case <-time.After(15 * time.Second):
+		t.Fatal("ConPTY 未收到中文横幅和一次性链接")
+	}
+	return nil, 0, ""
+}
+
+func listeners(t *testing.T, pid uint32) []string {
+	data, err := exec.Command("netstat.exe", "-ano").Output()
+	must(t, err)
+	var addrs []string
+	for _, line := range strings.Split(string(data), "\n") {
+		f := strings.Fields(line)
+		if len(f) == 5 && f[0] == "TCP" && f[3] == "LISTENING" && (f[4] == strconv.Itoa(int(pid)) || strings.HasSuffix(f[1], ":6688")) {
+			if f[4] != strconv.Itoa(int(pid)) {
+				t.Fatal("端口由其他进程占用")
+			}
+			addrs = append(addrs, f[1])
+		}
+	}
+	return addrs
+}
+
+func checkDisk(t *testing.T, want []string) string {
+	// 在 LoadConfig 收紧权限之前独立检查 Windows ACL。
+	err := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", `
+ $ErrorActionPreference='Stop'
+ $acl=Get-Acl -LiteralPath config.json
+ $rules=$acl.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier])
+ if (!$acl.AreAccessRulesProtected -or $rules.Count -ne 1 -or
+     $rules[0].IdentityReference.Value -ne [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value -or
+     $rules[0].AccessControlType -ne 'Allow' -or $rules[0].IsInherited -or
+     $rules[0].FileSystemRights -ne 'FullControl') { exit 1 }`).Run()
+	must(t, err)
+	raw, err := os.ReadFile(configPath)
+	must(t, err)
+	var disk Config
+	must(t, json.Unmarshal(raw, &disk))
+	if bytes.Contains(raw, []byte("SYNTH_")) {
+		t.Fatal("配置出现明文")
+	}
+	src := ""
+	for _, f := range disk.fields() {
+		s, _, err := parseSecret(*f.value)
+		if err != nil || s == "" || (src != "" && s != src) {
+			t.Fatal("密文格式或密钥来源异常")
+		}
+		src = s
+	}
+	cfg, err := LoadConfig()
+	must(t, err)
+	for i, f := range cfg.fields() {
+		if *f.value != want[i] {
+			t.Fatal("凭据解密不匹配")
+		}
+	}
+	return src
+}
+
+func TestWindowsSmoke(t *testing.T) {
+	exe := os.Getenv("CH_SMOKE_EXE")
+	if !filepath.IsAbs(exe) || os.Getenv("GITHUB_ACTIONS") != "true" {
+		t.Fatal("仅在 Windows CI 的独立进程中运行")
+	}
+	old, err := os.Getwd()
+	must(t, err)
+	must(t, os.Chdir(t.TempDir()))
+	t.Cleanup(func() { must(t, os.Chdir(old)) })
+	t.Setenv("APPDATA", t.TempDir())
+	for _, name := range []string{"CH_CAS_PASSWORD", "CH_NEWJW_PASSWORD", "CH_SMTP_PASSWORD", "CH_DEBUG", "NO_PROXY"} {
+		t.Setenv(name, "")
+	}
+	// 仅接受后立即断开，绝不读取或转发请求。
+	reject, err := net.Listen("tcp4", "127.0.0.1:0")
+	must(t, err)
+	defer reject.Close()
+	blocked := make(chan struct{}, 1)
+	go func() {
+		for {
+			c, err := reject.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+			select {
+			case blocked <- struct{}{}:
+			default:
+			}
+		}
+	}()
+	for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY"} {
+		t.Setenv(name, "http://"+reject.Addr().String())
+	}
+	markers := []string{"SYNTH_CAS_PASS_001", "SYNTH_JW_PASS_002", "SYNTH_SMTP_PASS_003", "SYNTH_JSESS_004", "SYNTH_ROUTE_005"}
+	// 仅删除本次新建的临时配置所引用、能解密测试标记的随机槽。
+	t.Cleanup(func() {
+		raw, err := os.ReadFile(configPath)
+		if os.IsNotExist(err) {
+			return
+		}
+		must(t, err)
+		var disk Config
+		must(t, json.Unmarshal(raw, &disk))
+		src, payload, err := parseSecret(disk.CasLogin.Password)
+		must(t, err)
+		id, ok := strings.CutPrefix(src, "v2:kr:")
+		if !ok {
+			return
+		}
+		k, err := systemKeys.read(src)
+		must(t, err)
+		v, err := (&secretKey{source: src, key: k}).open(payload, "cas_login.password")
+		if err != nil || v != markers[0] {
+			t.Fatal("无法确认测试槽归属")
+		}
+		must(t, keyring.Delete(service, id))
+		if _, err := keyring.Get(service, id); !errors.Is(err, keyring.ErrNotFound) {
+			t.Fatal("测试槽未删除")
+		}
+		t.Log("Credential Manager: test slot removed and verified")
+	})
+	keyboard, pid, link := startConsole(t, exe)
+	if strings.Join(listeners(t, pid), ",") != "127.0.0.1:6688" {
+		t.Fatal("监听地址异常")
+	}
+	t.Log("ConPTY: UTF-8 banner + token; only 127.0.0.1:6688")
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	var cookie *http.Cookie
+	request := func(path string, body []byte, code int) ([]byte, []*http.Cookie) {
+		method := "GET"
+		if body != nil {
+			method = "POST"
+		}
+		r, err := http.NewRequest(method, localURL+path, bytes.NewReader(body))
+		if err != nil {
+			t.Fatal("请求构造失败")
+		}
+		if cookie != nil {
+			r.AddCookie(cookie)
+		}
+		if body != nil {
+			r.Header.Set("Origin", localURL)
+			r.Header.Set("Sec-Fetch-Site", "same-origin")
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set("X-Requested-With", "CourseHelper")
+		}
+		res, err := client.Do(r)
+		if err != nil {
+			t.Fatal("本地请求失败")
+		}
+		defer res.Body.Close()
+		if res.StatusCode != code {
+			t.Fatalf("HTTP %s %s: got %d want %d", method, r.URL.Path, res.StatusCode, code)
+		}
+		b, err := io.ReadAll(res.Body)
+		must(t, err)
+		return b, res.Cookies()
+	}
+	for _, path := range []string{"/", "/getConfig", "/saveConfig"} {
+		request(path, nil, 401)
+	}
+	_, cookies := request(strings.TrimPrefix(link, localURL), nil, 303)
+	if len(cookies) != 1 || !strings.HasPrefix(cookies[0].Name, "ch_") || cookies[0].Value == "" {
+		t.Fatal("缺少会话")
+	}
+	cookie = cookies[0]
+	for _, path := range []string{"/", "/main.js", "/main.css"} {
+		request(path, nil, 200)
+	}
+	t.Log("HTTP: 401 x3, 303 + ch_ cookie, 200 x3")
+	var form map[string]any
+	data, _ := request("/getConfig", nil, 200)
+	must(t, json.Unmarshal(data, &form))
+	delete(form, "secret_status")
+	fields := Config{
+		CasLogin:   CasLogin{Username: "demo-cas", Level: "0", DingDingQrLoginEnabled: "0"},
+		NewjwLogin: NewjwLogin{Username: "demo-jw", Level: "1"},
+		SmtpEmail:  SmtpEmail{Username: "demo-mail", Host: "mail.invalid", Enabled: "0", Port: 465},
+		Cookies:    Cookies{Enabled: "0"},
+	}
+	for i, f := range fields.fields() {
+		*f.value = markers[i]
+	}
+	form["cas_login"], form["newjw_login"], form["smtp_email"], form["cookies"] = fields.CasLogin, fields.NewjwLogin, fields.SmtpEmail, fields.Cookies
+	form["course"] = [][]string{{"(2024-2025-1)-DEMO0001-01", "1"}}
+	var source string
+	for n := 0; n < 2; n++ {
+		form["user_agent"] = "demo-" + strconv.Itoa(n)
+		b, err := json.Marshal(form)
+		must(t, err)
+		request("/saveConfig", b, 200)
+		src := checkDisk(t, markers)
+		if n == 0 {
+			source = src
+			if src == "v2:file" {
+				if _, err := keyring.Get(service, "smoke-session-check"); !errors.Is(err, syscall.Errno(1312)) {
+					t.Fatal("文件降级未确认 ERROR_NO_SUCH_LOGON_SESSION")
+				}
+				t.Log("enc:v2:file: ERROR_NO_SUCH_LOGON_SESSION (1312)")
+			} else {
+				t.Log("enc:v2:kr: Windows Credential Manager readback OK")
+			}
+		} else if src != source {
+			t.Fatal("留空保存改变了密钥来源")
+		}
+		data, _ = request("/getConfig", nil, 200)
+		if bytes.Contains(data, []byte("SYNTH_")) || bytes.Contains(data, []byte("enc:v2:")) {
+			t.Fatal("配置回显泄漏")
+		}
+		form = nil
+		must(t, json.Unmarshal(data, &form))
+		status, ok := form["secret_status"].(map[string]any)
+		if !ok || len(status) != 4 || form["user_agent"] != "demo-"+strconv.Itoa(n) {
+			t.Fatal("状态或非敏感字段不符")
+		}
+		for _, v := range status {
+			if v != true {
+				t.Fatal("凭据未保留")
+			}
+		}
+		delete(form, "secret_status")
+		for _, f := range fields.fields() {
+			group, key, _ := strings.Cut(f.name, ".")
+			if form[group].(map[string]any)[key] != "" {
+				t.Fatal("敏感字段非空")
+			}
+		}
+		t.Logf("save %d: 200; protected DACL; encrypted + decrypted 5/5; no echo", n+1)
+	}
+	start := time.Now()
+	_, err = keyboard.WriteString("\r")
+	must(t, err)
+	for len(listeners(t, pid)) > 0 {
+		if time.Since(start) > 2*time.Second {
+			t.Fatal("端口未关闭")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// Windows 拒绝连接也可能延迟数秒，直接重新绑定验证端口可用。
+	l, err := net.Listen("tcp4", "127.0.0.1:6688")
+	must(t, err)
+	l.Close()
+	elapsed := time.Since(start)
+	if elapsed > 2*time.Second {
+		t.Fatal("关停超时")
+	}
+	t.Logf("6688 closed + rebound: %v", elapsed)
+	select {
+	case <-blocked:
+	case <-time.After(8 * time.Second):
+		t.Fatal("代理未拦截登录")
+	}
+	checkLog := func() bool {
+		b, err := os.ReadFile(filepath.Join("log_files", "app.log"))
+		must(t, err)
+		for _, v := range []string{"SYNTH_", "?token=", cookie.Value, "demo-cas", "demo-jw", "demo-mail"} {
+			if bytes.Contains(b, []byte(v)) {
+				t.Fatal("日志泄漏")
+			}
+		}
+		if _, err := os.Stat(filepath.Join("log_files", "debug.log")); !os.IsNotExist(err) {
+			t.Fatal("存在调试日志")
+		}
+		return bytes.Contains(b, []byte("读取配置文件成功")) && bytes.Contains(b, []byte("网络请求失败")) && bytes.Contains(b, []byte("登录失败..."))
+	}
+	for !checkLog() {
+		if time.Since(start) > 12*time.Second {
+			t.Fatal("未确认解密与离线登录失败")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Log("config loaded; loopback proxy blocked login; clean log; no debug")
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, exe)
+	cmd.Stdin = strings.NewReader("\n")
+	var out, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &out, &stderr
+	must(t, cmd.Run())
+	if strings.Contains(out.String()+stderr.String(), "?token=") || !strings.Contains(stderr.String(), "标准输出已重定向，不输出一次性链接") || !checkLog() {
+		t.Fatal("重定向或日志不符合要求")
+	}
+	t.Log("non-TTY: token hidden; Chinese stderr OK")
+}
