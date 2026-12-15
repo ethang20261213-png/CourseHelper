@@ -28,8 +28,41 @@ import (
 
 const localURL = "http://127.0.0.1:6688"
 
+// 托管机父进程可能没有控制台标准句柄。在 ConPTY 内打开真实控制台设备，
+// 把它们传给未经修改的 exe，并以 CP936 起始，覆盖传统中文控制台。
+func TestConsoleHost(t *testing.T) {
+	if os.Getenv("CH_CONPTY_HOST") != "1" {
+		t.Skip("仅由 ConPTY 启动")
+	}
+	in, err := os.OpenFile("CONIN$", os.O_RDWR, 0)
+	if err != nil {
+		os.Exit(11)
+	}
+	defer in.Close()
+	out, err := os.OpenFile("CONOUT$", os.O_RDWR, 0)
+	if err != nil {
+		os.Exit(12)
+	}
+	defer out.Close()
+	if windows.SetConsoleCP(936) != nil || windows.SetConsoleOutputCP(936) != nil {
+		os.Exit(13)
+	}
+	cmd := exec.Command(os.Getenv("CH_SMOKE_EXE"))
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = in, out, out
+	if cmd.Start() != nil {
+		os.Exit(14)
+	}
+	if os.WriteFile("child.pid", []byte(strconv.Itoa(cmd.Process.Pid)), 0600) != nil {
+		cmd.Process.Kill()
+		os.Exit(15)
+	}
+	if cmd.Wait() != nil {
+		os.Exit(16)
+	}
+}
+
 // 持续排空输出，避免 ClosePseudoConsole 等待管道而死锁。终端内容不得写入 CI 日志。
-func startConsole(t *testing.T, exe string) (*os.File, uint32, string) {
+func startConsole(t *testing.T) (*os.File, uint32, string) {
 	in, keyboard, err := os.Pipe()
 	must(t, err)
 	defer in.Close()
@@ -86,9 +119,12 @@ func startConsole(t *testing.T, exe string) (*os.File, uint32, string) {
 	si.Cb = uint32(unsafe.Sizeof(si))
 	si.ProcThreadAttributeList = attrs.List()
 	var pi windows.ProcessInformation
-	path, err := windows.UTF16PtrFromString(exe)
+	host, err := os.Executable()
 	must(t, err)
-	must(t, windows.CreateProcess(path, nil, nil, nil, false, windows.EXTENDED_STARTUPINFO_PRESENT, nil, nil, &si.StartupInfo, &pi))
+	t.Setenv("CH_CONPTY_HOST", "1")
+	path, err := windows.UTF16PtrFromString(windows.ComposeCommandLine([]string{host, "-test.run=^TestConsoleHost$"}))
+	must(t, err)
+	must(t, windows.CreateProcess(nil, path, nil, nil, false, windows.EXTENDED_STARTUPINFO_PRESENT|windows.CREATE_UNICODE_ENVIRONMENT, nil, nil, &si.StartupInfo, &pi))
 	windows.CloseHandle(pi.Thread)
 	t.Cleanup(func() {
 		defer windows.CloseHandle(pi.Process)
@@ -99,11 +135,15 @@ func startConsole(t *testing.T, exe string) (*os.File, uint32, string) {
 	})
 	select {
 	case u := <-ready:
-		return keyboard, pi.ProcessId, u
+		raw, err := os.ReadFile("child.pid")
+		must(t, err)
+		pid, err := strconv.ParseUint(string(raw), 10, 32)
+		must(t, err)
+		return keyboard, uint32(pid), u
 	case <-time.After(15 * time.Second):
 		var exit uint32
 		windows.GetExitCodeProcess(pi.Process, &exit)
-		t.Fatalf("ConPTY 超时: bytes=%d banner=%t Chinese=%t address=%t tokenPrefix=%t redirected=%t exit=%d listeners=%d", size.Load(), banner.Load(), chinese.Load(), address.Load(), token.Load(), redirected.Load(), exit, len(listeners(t, pi.ProcessId)))
+		t.Fatalf("ConPTY 超时: bytes=%d banner=%t Chinese=%t address=%t tokenPrefix=%t redirected=%t exit=%d", size.Load(), banner.Load(), chinese.Load(), address.Load(), token.Load(), redirected.Load(), exit)
 	}
 	return nil, 0, ""
 }
@@ -222,11 +262,11 @@ func TestWindowsSmoke(t *testing.T) {
 		}
 		t.Log("Credential Manager: test slot removed and verified")
 	})
-	keyboard, pid, link := startConsole(t, exe)
+	keyboard, pid, link := startConsole(t)
 	if strings.Join(listeners(t, pid), ",") != "127.0.0.1:6688" {
 		t.Fatal("监听地址异常")
 	}
-	t.Log("ConPTY: UTF-8 banner + token; only 127.0.0.1:6688")
+	t.Log("ConPTY: CP936 -> UTF-8 banner + token; only 127.0.0.1:6688")
 	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}, Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	var cookie *http.Cookie
 	request := func(path string, body []byte, code int) ([]byte, []*http.Cookie) {
