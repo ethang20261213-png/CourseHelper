@@ -83,12 +83,6 @@ type QrLoginStatusResp struct {
 	Data    string `json:"data"`
 }
 
-// GetReleasesResp 获取最新版本信息的响应结构体
-type GetReleasesResp struct {
-	TagName string `json:"tag_name"`
-	Body    string `json:"body"`
-}
-
 type GetStuInfoResp struct {
 	Xsxx struct {
 		NJDMID string `json:"NJDM_ID"`

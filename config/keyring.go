@@ -19,23 +19,27 @@ import (
 const service = "CourseHelper"
 
 type keyStore struct {
-	get func(string, string) (string, error)
-	set func(string, string, string) error
+	get     func(string, string) (string, error)
+	set     func(string, string, string) error
+	del     func(string, string) error
 	timeout time.Duration
-	busy chan struct{}
+	busy    chan struct{}
 }
 
-var systemKeys = &keyStore{keyring.Get, keyring.Set, 2 * time.Second, make(chan struct{}, 1)}
+var systemKeys = &keyStore{
+	get: keyring.Get, set: keyring.Set, del: keyring.Delete,
+	timeout: 2 * time.Second, busy: make(chan struct{}, 1),
+}
 
 type secretKey struct {
 	source string
-	key []byte
+	key    []byte
 }
 
 var errKey = errors.New("凭据密钥不可用，请恢复原密钥或解锁系统密钥环，原配置已保留")
 
 // 系统接口不可取消。最多允许一个未结束调用，超时结果不会交给下一次调用。
-func (s *keyStore) call(fn func() (string, error)) (string, error) {
+func (s *keyStore) call(fn func() (string, error), lateSuccess func()) (string, error) {
 	select {
 	case s.busy <- struct{}{}:
 	default:
@@ -43,20 +47,31 @@ func (s *keyStore) call(fn func() (string, error)) (string, error) {
 	}
 	type result struct {
 		value string
-		err error
+		err   error
 	}
-	done := make(chan result, 1)
+	// 无缓冲交接保证正常接收和超时回收互斥，只有接手的一方释放 busy。
+	done := make(chan result)
+	abandoned := make(chan struct{})
 	timer := time.NewTimer(s.timeout)
 	defer timer.Stop()
 	go func() {
 		v, err := fn()
-		<-s.busy
-		done <- result{v, err}
+		select {
+		case done <- result{v, err}:
+			// 调用方已接收结果。
+		case <-abandoned:
+			if err == nil && lateSuccess != nil {
+				lateSuccess()
+			}
+			<-s.busy
+		}
 	}()
 	select {
 	case r := <-done:
+		<-s.busy
 		return r.value, r.err
 	case <-timer.C:
+		close(abandoned)
 		return "", errKey
 	}
 }
@@ -68,6 +83,9 @@ func decodeKey(raw string) ([]byte, error) {
 	}
 	return b, nil
 }
+
+// ErrKeyLocation 表示密钥目录与程序目录或工作目录冲突。
+var ErrKeyLocation = errors.New("密钥目录冲突")
 
 // 包含目录本身。使用相对路径按目录边界判断，不把同名前缀当作父目录。
 func containsDir(parent, child string) bool {
@@ -83,10 +101,10 @@ func checkKeyLocation(realDir, realHome string, bases ...string) error {
 		}
 		// 家目录例外仅适用于它是密钥目录的严格祖先，反方向始终禁止。
 		if containsDir(realDir, real) {
-			return errors.New("程序或工作目录不可位于隔离密钥目录内")
+			return fmt.Errorf("%w：程序或工作目录不可位于隔离密钥目录内", ErrKeyLocation)
 		}
 		if containsDir(real, realDir) && real != realHome {
-			return errors.New("隔离密钥不可存放在程序或工作目录下")
+			return fmt.Errorf("%w：隔离密钥不可存放在程序或工作目录下", ErrKeyLocation)
 		}
 	}
 	return nil
@@ -164,7 +182,7 @@ func (s *keyStore) read(source string) ([]byte, error) {
 	if _, err := hex.DecodeString(id); err != nil {
 		return nil, errKey
 	}
-	v, err := s.call(func() (string, error) { return s.get(service, id) })
+	v, err := s.call(func() (string, error) { return s.get(service, id) }, nil)
 	if err != nil {
 		return nil, errKey
 	}
@@ -172,15 +190,20 @@ func (s *keyStore) read(source string) ([]byte, error) {
 }
 
 func (s *keyStore) create() (*secretKey, error) {
-	// 每次新建使用独立的随机槽名。迟到写入最多留下未引用的槽，不会替换旧密钥。
+	// 每次新建使用独立的随机槽名，超时回收只处理本次写入。
 	buf := make([]byte, 48)
 	if _, err := rand.Read(buf); err != nil {
 		return nil, err
 	}
 	id, key := hex.EncodeToString(buf[:16]), buf[16:]
 	source := "v2:kr:" + id
+	encoded := base64.StdEncoding.EncodeToString(key)
 	_, err := s.call(func() (string, error) {
-		return "", s.set(service, id, base64.StdEncoding.EncodeToString(key))
+		return "", s.set(service, id, encoded)
+	}, func() {
+		if got, err := s.get(service, id); err == nil && got == encoded {
+			_ = s.del(service, id)
+		}
 	})
 	if err == nil {
 		got, readErr := s.read(source)

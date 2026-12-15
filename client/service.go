@@ -424,24 +424,6 @@ func (c *Client) SearchCourse(req *SearchCourseReq) (*SearchCourseResp, error) {
 	return &searchCourseResp, nil
 }
 
-// GetReleases 获取仓库最新版本
-func (c *Client) GetReleases() (*GetReleasesResp, error) {
-	url := "https://api.github.com/repos/ethang20261213-png/CourseHelper/releases/latest"
-	// 获取仓库最新版本
-	result, _, err := c.Get(url, nil)
-	if err != nil {
-		return nil, err
-	}
-	// 解析仓库最新版本
-	var releasesResp GetReleasesResp
-	err = json.Unmarshal(result, &releasesResp)
-	if err != nil {
-		return nil, err
-	}
-
-	return &releasesResp, nil
-}
-
 func (c *Client) GetStuInfo() error {
 	// 课表
 	url := "https://newjw.hdu.edu.cn/jwglxt/kbcx/xskbcx_cxXsgrkb.html?gnmkdm=N2151&xnm=2022&xqm=3"

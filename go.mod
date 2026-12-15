@@ -6,7 +6,6 @@ toolchain go1.23.4
 
 require (
 	github.com/antchfx/htmlquery v1.3.3
-	github.com/corpix/uarand v0.2.0
 	github.com/fatih/color v1.18.0
 	github.com/iancoleman/orderedmap v0.3.0
 	github.com/makiuchi-d/gozxing v0.1.1

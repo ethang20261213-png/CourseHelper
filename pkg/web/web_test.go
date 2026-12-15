@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -289,4 +290,31 @@ func TestLiveListenerAndDistinctSession(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	check(t, Shutdown(ctx, s))
+}
+
+func TestSaveKeyLocationConflict(t *testing.T) {
+	s, link := fixture(t)
+	cookie := redeem(t, s, link)
+	cwd, err := os.Getwd()
+	check(t, err)
+	home := filepath.Join(cwd, "nested-home")
+	for _, name := range []string{"HOME", "USERPROFILE", "XDG_CONFIG_HOME", "AppData"} {
+		t.Setenv(name, home)
+	}
+	keyring.MockInitWithError(os.ErrPermission)
+	t.Cleanup(keyring.MockInit)
+	c, err := config.LoadConfig()
+	check(t, err)
+	u := update{WebConfig: view(c).WebConfig}
+	u.CasLogin.Password = "test-marker"
+	body, err := json.Marshal(u)
+	check(t, err)
+	w := request(s, "POST", "/saveConfig", cookie, body, nil)
+	const want = "密钥目录与程序目录或工作目录冲突，请将程序移至独立目录并在该目录中启动后重试"
+	if w.Code != http.StatusInternalServerError || strings.TrimSpace(w.Body.String()) != want {
+		t.Fatal("目录冲突必须只返回无路径的操作提示和 500")
+	}
+	if _, err := os.Stat("config.json"); !os.IsNotExist(err) {
+		t.Fatal("目录冲突时不应写入配置")
+	}
 }

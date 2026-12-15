@@ -255,3 +255,77 @@ func TestTimeoutReadingExistingKey(t *testing.T) {
 		t.Fatal("读取密钥超时后发生了回写")
 	}
 }
+
+func TestLateKeyringWriteCleanup(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		setErr, getErr       error
+		replaced, wantDelete bool
+	}{
+		{name: "owned", wantDelete: true},
+		{name: "replaced", replaced: true},
+		{name: "read-failed", getErr: errKey},
+		{name: "write-failed", setErr: errKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sandbox(t)
+			slots := map[string]string{"existing": "untouched"}
+			release := make(chan struct{})
+			var id string
+			var reads, deletes int
+			s := &keyStore{timeout: 20 * time.Millisecond, busy: make(chan struct{}, 1)}
+			s.set = func(name, account, value string) error {
+				<-release
+				if name != service || len(account) != 32 {
+					t.Error("写入目标异常")
+				}
+				id = account
+				if tc.setErr == nil {
+					slots[id] = value
+					if tc.replaced {
+						slots[id] = "replacement"
+					}
+				}
+				return tc.setErr
+			}
+			s.get = func(name, account string) (string, error) {
+				reads++
+				if name != service || account != id || len(s.busy) != 1 {
+					t.Error("未在互斥槽内核对本次写入")
+				}
+				return slots[account], tc.getErr
+			}
+			s.del = func(name, account string) error {
+				deletes++
+				if name != service || account != id || len(s.busy) != 1 {
+					t.Error("删除范围或互斥状态异常")
+				}
+				delete(slots, account)
+				return nil
+			}
+			k, err := s.create()
+			close(release)
+			select {
+			case s.busy <- struct{}{}:
+				<-s.busy
+			case <-time.After(2 * time.Second):
+				t.Fatal("延迟写入没有释放互斥槽")
+			}
+			must(t, err)
+			if k.source != "v2:file" || slots["existing"] != "untouched" || id == "" {
+				t.Fatal("未降级到文件或原有槽位异常")
+			}
+			if (tc.setErr == nil && reads != 1) || (tc.setErr != nil && reads != 0) {
+				t.Fatal("归属核对次数异常")
+			}
+			_, exists := slots[id]
+			if tc.wantDelete {
+				if deletes != 1 || exists {
+					t.Fatal("未精准回收孤儿槽位")
+				}
+			} else if deletes != 0 || exists != (tc.setErr == nil) || (tc.replaced && slots[id] != "replacement") {
+				t.Fatal("误删或改写了未确认归属的槽位")
+			}
+		})
+	}
+}

@@ -203,6 +203,10 @@ func (a *app) save(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := config.SaveConfig(c); err != nil {
+		if errors.Is(err, config.ErrKeyLocation) {
+			http.Error(w, "密钥目录与程序目录或工作目录冲突，请将程序移至独立目录并在该目录中启动后重试", http.StatusInternalServerError)
+			return
+		}
 		http.Error(w, "保存失败，请检查密钥、文件权限及配置是否已变化", http.StatusInternalServerError)
 		return
 	}
