@@ -1,0 +1,110 @@
+name: CI
+on:
+  push:
+  pull_request:
+  workflow_call:
+    inputs:
+      package:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ['1.23.x', stable]
+    env:
+      GOTOOLCHAIN: local
+      GOSUMDB: sum.golang.org
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+      - name: 解析并验证依赖
+        run: |
+          set -euo pipefail
+          go version
+          go mod tidy
+          go mod verify
+          git diff --exit-code -- go.mod
+          if ! git diff --quiet -- go.sum; then
+            echo '::warning::go.sum 有差异，请核对并提交下方补丁。'
+            git diff -- go.sum
+          fi
+      - name: 检查与竞态测试
+        env:
+          CGO_ENABLED: '1'
+          GOFLAGS: -mod=readonly
+        run: |
+          go vet ./...
+          go test -race -v ./...
+      - name: 无 CGO 六端构建
+        env:
+          CGO_ENABLED: '0'
+          GOFLAGS: -mod=readonly
+        run: |
+          set -euo pipefail
+          mkdir dist
+          : > "$RUNNER_TEMP/modules.txt"
+          cp "$(go env GOROOT)/LICENSE" dist/THIRD-PARTY-NOTICES.txt
+          for os in windows linux darwin; do
+            ext=
+            if [[ "$os" == windows ]]; then ext=.exe; fi
+            for arch in amd64 arm64; do
+              file="dist/CourseHelper-$os-$arch$ext"
+              GOOS="$os" GOARCH="$arch" go build -trimpath -o "$file" ./cmd/CourseHelper
+              GOOS="$os" GOARCH="$arch" go list -deps -f '{{with .Module}}{{if not .Main}}{{.Dir}}{{end}}{{end}}' ./cmd/CourseHelper >> "$RUNNER_TEMP/modules.txt"
+              test -s "$file"
+              go version -m "$file" | grep -F 'CGO_ENABLED=0'
+            done
+          done
+          test "$(find dist -maxdepth 1 -type f -name 'CourseHelper-*' | wc -l)" -eq 6
+          while IFS= read -r dir; do
+            [[ -n "$dir" ]] || continue
+            for notice in "$dir"/{LICENSE*,LICENCE*,COPYING*,NOTICE*}; do
+              [[ -f "$notice" ]] || continue
+              printf '\n\n--- %s ---\n' "${notice#$(go env GOMODCACHE)/}" >> dist/THIRD-PARTY-NOTICES.txt
+              cat "$notice" >> dist/THIRD-PARTY-NOTICES.txt
+            done
+          done < <(sort -u "$RUNNER_TEMP/modules.txt")
+          cp LICENSE README.md config.example.json dist/
+          cd dist
+          sha256sum CourseHelper-* LICENSE README.md config.example.json THIRD-PARTY-NOTICES.txt > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+      - name: 暂存经验证的发布文件
+        if: inputs.package && matrix.go == 'stable'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: verified-coursehelper
+          path: dist/
+          if-no-files-found: error
+          retention-days: 2
+
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.23.x'
+          cache: false
+      - name: 原生配置与文件权限测试
+        run: |
+          go mod tidy
+          go mod verify
+          go test -mod=readonly -v ./internal/privatefs ./config ./pkg/web ./client ./util

@@ -1,0 +1,46 @@
+# 安全版仅允许手工选择已有标签，并只建立草稿。
+name: Release draft
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/ci.yml
+    with:
+      package: true
+
+  draft:
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: verified-coursehelper
+          path: dist
+      - name: 复核校验和及文件数量
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          test "$(find . -type f | wc -l)" -eq 11
+          sha256sum -c SHA256SUMS.txt
+      - name: 生成草稿
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: CourseHelper ${{ github.ref_name }}
+          draft: true
+          overwrite_files: false
+          fail_on_unmatched_files: true
+          files: |
+            dist/CourseHelper-*
+            dist/SHA256SUMS.txt
+            dist/LICENSE
+            dist/THIRD-PARTY-NOTICES.txt
+            dist/README.md
+            dist/config.example.json

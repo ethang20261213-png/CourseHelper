@@ -1,0 +1,19 @@
+.idea/
+.vscode/
+
+# 本地配置与缓存文件
+config.json
+course.json
+ClientBodyConfig.json
+
+# 日志与导出表格
+log_files/
+*.xlsx
+
+# 密钥、原子写入临时文件与构建产物
+master.key
+.coursehelper-*
+CourseHelper
+CourseHelper.exe
+build/
+dist/

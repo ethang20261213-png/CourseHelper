@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<!-- 安全版将样式和交互移至同源资源。 -->
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>CourseHelper · 本地配置</title>
+    <link rel="stylesheet" href="/main.css">
+    <script src="/main.js" defer></script>
+  </head>
+  <body>
+    <h1>CourseHelper · 本地配置</h1>
+    <div class="container">
+      <p class="notice">推荐钉钉扫码登录并将 CAS 设为优先。密码留空会保留原值。更换账号将清除旧会话，更换邮件服务器或账号需重新填写授权码。请勿分享配置链接。</p>
+      <form id="configForm" autocomplete="off" method="post">
+        <div class="form-group">
+          <h2>CAS 登录 (统一身份认证)</h2>
+          <label for="casPriority">
+            <input type="radio" id="casPriority" name="priority" checked>
+                    CAS 登录优先
+                </label>
+        </div>
+        <div class="form-group" id="casLoginGroup">
+          <div class="form-group">
+            <label for="casUsername">CAS 登录账号</label>
+            <input type="text" id="casUsername" name="casUsername">
+          </div>
+          <div class="form-group">
+            <label for="casPassword">CAS 登录密码</label>
+            <input type="password" id="casPassword" name="casPassword" autocomplete="new-password">
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="dingDingQrLoginEnabled">
+            <input type="checkbox" id="dingDingQrLoginEnabled" name="dingDingQrLoginEnabled">
+                    启用钉钉扫码，代替 CAS 账号密码登录
+                </label>
+        </div>
+        <hr>
+        <div class="form-group" id="newJwGroup">
+          <div class="form-group">
+            <h2>NewJW 登录 (新正方教务系统账号)</h2>
+            <label for="newjwPriority">
+              <input type="radio" id="newjwPriority" name="priority">
+                        NewJW 登录优先
+                    </label>
+          </div>
+          <div class="form-group">
+            <label for="newjwUsername">NewJW 登录账号</label>
+            <input type="text" id="newjwUsername" name="newjwUsername">
+          </div>
+          <div class="form-group">
+            <label for="newjwPassword">NewJW 登录密码</label>
+            <input type="password" id="newjwPassword" name="newjwPassword" autocomplete="new-password">
+          </div>
+          <hr>
+        </div>
+        <div class="form-group">
+          <h2>Cookies 设置</h2>
+          <label for="cookiesEnabled">
+            <input type="checkbox" id="cookiesEnabled" name="cookiesEnabled" checked>
+                    启用 Cookies
+                </label>
+        </div>
+        <p>登录成功后会自动更新 Cookie。</p>
+        <div class="form-group" id="cookiesGroup">
+          <div class="form-group">
+            <label for="JSESSIONID">JSESSIONID</label>
+            <input type="password" id="JSESSIONID" name="JSESSIONID" autocomplete="off">
+          </div>
+          <div class="form-group">
+            <label for="route">Route</label>
+            <input type="password" id="route" name="route" autocomplete="off">
+          </div>
+        </div>
+        <label>
+          <input type="checkbox" id="clearCookies">清除已保存 Cookie（下次登录成功可能重新保存）</label>
+        <hr>
+        <div class="form-group">
+          <h2>User-Agent 设置</h2>
+          <p>留空将随机生成浏览器标识。</p>
+          <label for="userAgent">User-Agent</label>
+          <input type="text" id="userAgent" name="userAgent">
+        </div>
+        <hr>
+        <div class="form-group">
+          <h2>学年学期设置</h2>
+          <p>例如 2024-2025-1 学期，学年填 2024，学期填 1。</p>
+          <label for="xueNian">学年</label>
+          <input type="text" id="xueNian" name="xueNian">
+        </div>
+        <div class="form-group">
+          <label for="xueQi">学期</label>
+          <input type="number" id="xueQi" name="xueQi" value="1">
+        </div>
+        <hr>
+        <div class="form-group">
+          <h2>课程设置</h2>
+          <button type="button" id="addCourse">新增课程</button>
+        </div>
+        <p>课程按下方顺序执行。请核对每行的选课或退课状态。</p>
+        <div class="form-group">
+          <div id="courseContainer"></div>
+          <template id="rowTemplate">
+            <div class="course-row">
+              <input type="text" class="course-input">
+              <label>
+                <input type="checkbox" class="course-checkbox" checked>
+                            勾选为选课，取消勾选为退课
+                        </label>
+              <button type="button" class="course-sort-button move-up" title="上移" aria-label="上移课程">↑</button>
+              <button type="button" class="course-sort-button move-down" title="下移" aria-label="下移课程">↓</button>
+              <button type="button" class="delete">删除</button>
+            </div>
+          </template>
+        </div>
+        <hr>
+        <div class="form-group">
+          <h2>蹲课设置</h2>
+          <label for="waitCoursePriority">
+            <input type="checkbox" id="waitCoursePriority" name="wait_course">
+                    启用蹲课
+                </label>
+        </div>
+        <p>开启后停用定时退选，仅处理已勾选课程。</p>
+        <div class="form-group" id="intervalGroup">
+          <label for="interval">查询课程间隔时间，单位秒</label>
+          <input type="number" id="interval" name="interval">
+        </div>
+        <hr>
+        <div class="form-group" id="allsmtpGroup">
+          <div class="form-group">
+            <h2>SMTP 邮箱提醒配置</h2>
+            <p>仅在蹲课模式下有效。</p>
+            <label for="smtpEnabled">
+              <input type="checkbox" id="smtpEnabled" name="smtpEnabled">
+                        启用 SMTP
+                    </label>
+          </div>
+          <div class="form-group" id="smtpGroup">
+            <div class="form-group">
+              <label for="smtpHost">SMTP 服务器地址</label>
+              <input type="text" id="smtpHost" name="smtpHost">
+            </div>
+            <div class="form-group">
+              <label for="smtpPort">SMTP 端口</label>
+              <select id="smtpPort">
+                <option value="465">465 · 隐式 TLS</option>
+                <option value="587">587 · 强制 STARTTLS</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="smtpUsername">SMTP 用户名</label>
+              <input type="text" id="smtpUsername" name="smtpUsername">
+            </div>
+            <div class="form-group">
+              <label for="smtpPassword">SMTP 密码</label>
+              <input type="password" id="smtpPassword" name="smtpPassword" autocomplete="new-password">
+            </div>
+            <div class="form-group">
+              <label for="smtpTo">发送目标邮箱</label>
+              <input type="text" id="smtpTo" name="smtpTo">
+            </div>
+          </div>
+          <hr>
+        </div>
+        <div class="form-group" id="startTimeGroup">
+          <div class="form-group">
+            <h2>开始时间设置</h2>
+            <label for="startTime">选课开始时间 (格式: YYYY-MM-DD HH:mm:ss)</label>
+            <input type="text" id="startTime" name="startTime">
+          </div>
+          <hr>
+        </div>
+        <button type="button" id="save" disabled>保存配置</button>
+        <p role="status" id="status" aria-live="polite">正在读取配置…</p>
+      </form>
+    </div>
+    <div class="footer">CourseHelper · 本地安全选课配置工具</div>
+  </body>
+</html>
