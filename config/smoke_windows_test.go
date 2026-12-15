@@ -16,6 +16,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -41,9 +42,14 @@ func startConsole(t *testing.T, exe string) (*os.File, uint32, string) {
 	must(t, windows.CreatePseudoConsole(windows.Coord{X: 220, Y: 50}, windows.Handle(in.Fd()), windows.Handle(out.Fd()), 0, &h))
 	t.Cleanup(func() { windows.ClosePseudoConsole(h) })
 	ready := make(chan string, 1)
+	var size atomic.Int64
+	var banner, address, token, redirected, chinese atomic.Bool
 	go func() {
 		link := regexp.MustCompile(`http://127\.0\.0\.1:6688/\?token=[A-Za-z0-9_-]{43}`)
+		// ConPTY 输出为 VT 流，光标移动和颜色指令可能穿插在可见文本中。
+		vt := regexp.MustCompile(`\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\))`)
 		var data bytes.Buffer
+		answered := false
 		buf := make([]byte, 4096)
 		for {
 			n, err := screen.Read(buf)
@@ -51,7 +57,20 @@ func startConsole(t *testing.T, exe string) (*os.File, uint32, string) {
 				return
 			}
 			data.Write(buf[:n])
-			if u := link.FindString(data.String()); u != "" && strings.Contains(data.String(), "本地安全选课助手") {
+			raw := data.String()
+			if !answered && strings.Contains(raw, "\x1b[6n") {
+				// 响应终端的光标位置查询。
+				keyboard.WriteString("\x1b[1;1R")
+				answered = true
+			}
+			visible := strings.Join(strings.Fields(vt.ReplaceAllString(raw, "")), "")
+			size.Store(int64(len(raw)))
+			banner.Store(strings.Contains(visible, "CourseHelper"))
+			address.Store(strings.Contains(visible, localURL))
+			token.Store(strings.Contains(visible, "?token="))
+			redirected.Store(strings.Contains(visible, "标准输出已重定向"))
+			chinese.Store(strings.Contains(visible, "本地安全选课助手"))
+			if u := link.FindString(visible); u != "" && chinese.Load() {
 				ready <- u
 				io.Copy(io.Discard, screen)
 				return
@@ -82,7 +101,9 @@ func startConsole(t *testing.T, exe string) (*os.File, uint32, string) {
 	case u := <-ready:
 		return keyboard, pi.ProcessId, u
 	case <-time.After(15 * time.Second):
-		t.Fatal("ConPTY 未收到中文横幅和一次性链接")
+		var exit uint32
+		windows.GetExitCodeProcess(pi.Process, &exit)
+		t.Fatalf("ConPTY 超时: bytes=%d banner=%t Chinese=%t address=%t tokenPrefix=%t redirected=%t exit=%d listeners=%d", size.Load(), banner.Load(), chinese.Load(), address.Load(), token.Load(), redirected.Load(), exit, len(listeners(t, pi.ProcessId)))
 	}
 	return nil, 0, ""
 }
