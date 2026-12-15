@@ -166,15 +166,26 @@ func listeners(t *testing.T, pid uint32) []string {
 
 func checkDisk(t *testing.T, want []string) string {
 	// 在 LoadConfig 收紧权限之前独立检查 Windows ACL。
-	err := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", `
- $ErrorActionPreference='Stop'
- $acl=Get-Acl -LiteralPath config.json
- $rules=$acl.GetAccessRules($true,$true,[System.Security.Principal.SecurityIdentifier])
- if (!$acl.AreAccessRulesProtected -or $rules.Count -ne 1 -or
-     $rules[0].IdentityReference.Value -ne [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value -or
-     $rules[0].AccessControlType -ne 'Allow' -or $rules[0].IsInherited -or
-     $rules[0].FileSystemRights -ne 'FullControl') { exit 1 }`).Run()
+	sd, err := windows.GetNamedSecurityInfo(configPath, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	must(t, err)
+	control, _, err := sd.Control()
+	must(t, err)
+	acl, _, err := sd.DACL()
+	must(t, err)
+	if control&windows.SE_DACL_PROTECTED == 0 || acl == nil || acl.AceCount != 1 {
+		t.Fatal("要求受保护且仅含一条 ACE 的 DACL")
+	}
+	var ace *windows.ACCESS_ALLOWED_ACE
+	must(t, windows.GetAce(acl, 0, &ace))
+	if ace == nil || ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE || ace.Header.AceFlags != 0 || ace.Mask != 0x1f01ff {
+		t.Fatal("要求显式允许、无继承且完全控制")
+	}
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	must(t, err)
+	sid := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+	if !sid.IsValid() || !sid.Equals(user.User.Sid) {
+		t.Fatal("授权主体不是当前用户")
+	}
 	raw, err := os.ReadFile(configPath)
 	must(t, err)
 	var disk Config
