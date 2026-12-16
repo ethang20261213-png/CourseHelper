@@ -1,0 +1,47 @@
+name: 报告程序问题
+description: 反馈可复现的功能、界面或兼容性问题
+title: "[问题] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > [!CAUTION]
+        > **此表单公开可见。绝不粘贴密码、邮箱授权码、Cookie、一次性链接或原始调试文件。**
+        > 请勿提供学号、邮箱地址、二维码、配置文件、原始日志或终端截图。用虚构数据描述问题。
+
+        涉及凭据泄露、越权或其他安全问题，请改用[私密漏洞报告](https://github.com/ethang20261213-png/CourseHelper/security/advisories/new)。
+  - type: input
+    id: platform
+    attributes:
+      label: 操作系统、系统版本和处理器架构
+      placeholder: 例如 Windows 11 amd64 或 macOS 15 arm64
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: CourseHelper 版本号或提交号
+      placeholder: 例如 v1.0.0
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 从启动方式写起。请用虚构数据，无需重复提交真实选课请求。
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: 预期结果与实际现象
+      description: 写明在哪一步出现差异。如有报错，仅概述脱敏后的提示。
+    validations:
+      required: true
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 发布前确认
+      options:
+        - label: 我已移除个人信息和所有凭据，未附加原始日志、调试文件或一次性链接。
+          required: true

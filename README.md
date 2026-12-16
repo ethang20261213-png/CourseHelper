@@ -45,5 +45,5 @@ CGO_ENABLED=1 go test -race -v ./...
 CGO_ENABLED=0 go build -trimpath -o build/CourseHelper ./cmd/CourseHelper
 ```
 
-- 每次推送都会自动触发 [CI](.github/workflows/ci.yml) 执行 Go 1.23 / 稳定版竞态测试、Windows/macOS 原生权限测试与六端无 CGO 交叉编译。
+- 每次推送都会触发 [CI](.github/workflows/ci.yml)。Linux 在 Go 1.23.x 和 Go 稳定版下运行竞态测试，并为 Windows、macOS 和 Linux 的 amd64、arm64 架构构建六个无 CGO 版本。Windows 托管机执行原生权限测试和 ConPTY 端到端冒烟测试。macOS 原生测试在本地 Mac 上执行。
 - 正式发版通过 [Release draft](.github/workflows/release.yml) 手动选择标签触发，校验六端产物及 `SHA256SUMS.txt` 后生成发布草稿。
